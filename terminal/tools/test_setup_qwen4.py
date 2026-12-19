@@ -869,6 +869,190 @@ class InstallQwen4OnStrataPoly(unittest.TestCase):
             self.assertEqual(dl, [])                                 # both files are there
             self.assertIn((second.name, pin[1]), seen)
 
+    def test_lora_split_spec_matches_engine_drive_letter_and_scale_rules(self):
+        self.assertEqual(setup.split_lora_spec(r"C:\models\adapter.gguf"), (r"C:\models\adapter.gguf", None))
+        self.assertEqual(setup.split_lora_spec(r"C:\models\adapter.gguf:0.75"), (r"C:\models\adapter.gguf", "0.75"))
+        self.assertEqual(setup.split_lora_spec("/tmp/a:b.gguf"), ("/tmp/a:b.gguf", None))
+        self.assertEqual(setup.split_lora_spec("/tmp/a.gguf:0.0"), ("/tmp/a.gguf", "0.0"))
+        self.assertEqual(setup.split_lora_spec("/tmp/a.gguf:-0.5"), ("/tmp/a.gguf", "-0.5"))
+        self.assertEqual(setup.split_lora_spec("/tmp/a.gguf:1e-2"), ("/tmp/a.gguf", "1e-2"))
+        self.assertEqual(setup.split_lora_spec("/tmp/a.gguf:1e40"), ("/tmp/a.gguf:1e40", None))
+        self.assertEqual(setup.split_lora_spec("/tmp/a.gguf:１.５"), ("/tmp/a.gguf:１.５", None))
+        self.assertEqual(setup.split_lora_spec("/tmp/a.gguf:1_0"), ("/tmp/a.gguf:1_0", None))
+        self.assertEqual(setup.split_lora_spec("/tmp/a.gguf:nan"), ("/tmp/a.gguf:nan", None))
+        self.assertEqual(setup.split_lora_spec("/tmp/a.gguf:inf"), ("/tmp/a.gguf:inf", None))
+        self.assertEqual(setup.split_lora_spec("/tmp/a.gguf:"), ("/tmp/a.gguf:", None))
+        self.assertEqual(setup.split_lora_spec(":0.5"), (":0.5", None))
+        self.assertEqual(setup.split_lora_spec("   :0.5"), ("", None))
+        self.assertEqual(setup.split_lora_spec("   "), ("", None))
+
+    def test_lora_opt_in_persistence_repeatable_and_validation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            a1 = t / "LPFchan-v3.1.gguf"
+            a1.write_bytes(b"GGUF-1")
+            a2 = t / "style.gguf"
+            a2.write_bytes(b"GGUF-2")
+            a3 = t / "replace.gguf"
+            a3.write_bytes(b"GGUF-3")
+            bad = t / "not-gguf.txt"
+            bad.write_text("plain text", encoding="utf-8")
+
+            # Opt-in default: no --lora when omitted
+            cfg_path = t / "strata-qwen4-ud-q4_k_xl.json"
+            rc, out, _eng, _cmds, dl = self._run_install(t, self._base_args(t, vision="no"))
+            self.assertEqual(rc, 0, out)
+            cfg0 = json.loads(cfg_path.read_text(encoding="utf-8"))
+            self.assertNotIn("--lora", cfg0["args"])
+            self.assertNotIn("--lora", cfg0.get("user_args", []))
+
+            # Repeatable --lora with optional :SCALE; resolved to absolute paths; no download
+            old_cwd = os.getcwd()
+            try:
+                os.chdir(t)
+                a = self._base_args(t, vision="no", lora=[a1.name, f"{a2.name}:0.5"])
+                rc, out, _eng, _cmds, dl = self._run_install(t, a)
+            finally:
+                os.chdir(old_cwd)
+            self.assertEqual(rc, 0, out)
+            self.assertFalse(any("LPFchan" in u for u, _ in dl), dl)
+            cfg1 = json.loads(cfg_path.read_text(encoding="utf-8"))
+            want1 = [str(a1.resolve()), f"{a2.resolve()}:0.5"]
+            got1 = [g[1] for g in setup.user_args.groups(cfg1["args"]) if setup.user_args.flag_of(g) == "--lora"]
+            got1_u = [g[1] for g in setup.user_args.groups(cfg1["user_args"]) if setup.user_args.flag_of(g) == "--lora"]
+            self.assertEqual(got1, want1)
+            self.assertEqual(got1_u, want1)
+            # server.engine_args keeps repeatable --lora entries in order
+            resolved1 = S.engine_args(cfg1, announce=False)
+            self.assertEqual(
+                [g[1] for g in setup.user_args.groups(resolved1) if setup.user_args.flag_of(g) == "--lora"],
+                want1,
+            )
+
+            # Re-run without --lora preserves both saved adapters
+            rc, out, _eng, _cmds, _dl = self._run_install(t, self._base_args(t, vision="no"))
+            self.assertEqual(rc, 0, out)
+            cfg2 = json.loads(cfg_path.read_text(encoding="utf-8"))
+            got2 = [g[1] for g in setup.user_args.groups(cfg2["args"]) if setup.user_args.flag_of(g) == "--lora"]
+            self.assertEqual(got2, want1)
+
+            # Legacy config without args_written OR user_args: exercises USER_KEPT_FLAGS / dropped_by_setup
+            legacy = dict(cfg2)
+            legacy.pop("args_written", None)
+            legacy.pop("user_args", None)
+            cfg_path.write_text(json.dumps(legacy), encoding="utf-8")
+            rc, out, _eng, _cmds, _dl = self._run_install(t, self._base_args(t, vision="no"))
+            self.assertEqual(rc, 0, out)
+            cfg_legacy = json.loads(cfg_path.read_text(encoding="utf-8"))
+            self.assertEqual(
+                [g[1] for g in setup.user_args.groups(cfg_legacy["args"]) if setup.user_args.flag_of(g) == "--lora"],
+                want1,
+            )
+
+            # Replacing with a new --lora replaces all previous adapters (even without args_written or user_args)
+            legacy2 = dict(cfg_legacy)
+            legacy2.pop("args_written", None)
+            legacy2.pop("user_args", None)
+            cfg_path.write_text(json.dumps(legacy2), encoding="utf-8")
+            rc, out, _eng, _cmds, _dl = self._run_install(t, self._base_args(t, vision="no", lora=[f"{a3}:0.75"]))
+            self.assertEqual(rc, 0, out)
+            cfg3 = json.loads(cfg_path.read_text(encoding="utf-8"))
+            self.assertEqual(
+                [g[1] for g in setup.user_args.groups(cfg3["args"]) if setup.user_args.flag_of(g) == "--lora"],
+                [f"{a3.resolve()}:0.75"],
+            )
+
+            # Deleting --lora from args and user_args removes it cleanly (with and without args_written)
+            for drop_written in (False, True):
+                cleaned = json.loads(cfg_path.read_text(encoding="utf-8"))
+                for key in ("args", "user_args"):
+                    cleaned[key] = setup.user_args.flat(
+                        [g for g in setup.user_args.groups(cleaned.get(key, [])) if setup.user_args.flag_of(g) != "--lora"]
+                    )
+                if drop_written:
+                    cleaned.pop("args_written", None)
+                cfg_path.write_text(json.dumps(cleaned), encoding="utf-8")
+                rc, out, _eng, _cmds, _dl = self._run_install(t, self._base_args(t, vision="no"))
+                self.assertEqual(rc, 0, out)
+                after = json.loads(cfg_path.read_text(encoding="utf-8"))
+                self.assertNotIn("--lora", after["args"])
+                self.assertNotIn("--lora", after.get("user_args", []))
+
+            # Validation errors: non-Qwen4 family, missing file, directory, non-GGUF header, empty path
+            for bad_args, want_msg in (
+                (("glm", [str(a1)]), "only supported for Qwen4 families"),
+                (("qwen4", [str(t / "missing.gguf")]), "file not found"),
+                (("qwen4", [str(t)]), "not a directory"),
+                (("qwen4", [str(bad)]), "no GGUF header"),
+                (("qwen4", ["   "]), "needs a path"),
+                (("qwen4", ["   :0.5"]), "needs a path"),
+                (("qwen4", [":0.5"]), "file not found"),
+            ):
+                with self.subTest(bad_args=bad_args), contextlib.redirect_stdout(io.StringIO()) as buf:
+                    with self.assertRaises(SystemExit):
+                        setup.resolve_qwen4_loras(*bad_args)
+                    self.assertIn(want_msg, buf.getvalue())
+
+            # All Qwen4 families are accepted
+            for qfam in ("qwen4", "qwen4-gsq", "qwen4-gsq-swift"):
+                self.assertEqual(setup.resolve_qwen4_loras(qfam, [f"{a1}:0.25"]), [f"{a1.resolve()}:0.25"])
+
+            # CLI early non-Qwen4 rejection via setup.main()
+            with contextlib.redirect_stdout(io.StringIO()) as buf:
+                with self.assertRaises(SystemExit):
+                    with mock.patch.object(setup.sys, "argv", ["setup.py", "--family", "glm", "--lora", str(a1)]):
+                        setup.main()
+                self.assertIn("only supported for Qwen4 families", buf.getvalue())
+
+    def test_lora_with_external_mtp_sidecar_and_dflash2_warning(self):
+        with mock.patch.object(setup.sys, "platform", "linux"), tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            adapter = t / "adapter.gguf"
+            adapter.write_bytes(b"GGUF-1")
+
+            # External MTP sidecar remains enabled alongside --lora (no DFlash2 warning)
+            main_gguf = self._single_file_model(t / "mine", "mtp-Qwen4-35B-A3B-Uncensored-Q4_K_M.gguf")
+            sidecar = main_gguf.with_name("mtp-Qwen4-35B-A3B-Uncensored-Q4_K_M.gguf")
+            fam = setup.QWEN4_FAMILIES["qwen4"]
+            size = dict(fam["models"]["UD-Q4_K_XL"], about="your own file")
+            with mock.patch.dict(fam["models"], {"Q4_K_M": size}):
+                a = self._base_args(t, model="Q4_K_M", vision="no", _custom_gguf_shards=[main_gguf], lora=[str(adapter)])
+                rc, out, _eng, _cmds, _dl = self._run_install(t, a)
+                self.assertEqual(rc, 0, out)
+                self.assertIn("MTP sidecar mtp-Qwen4-35B-A3B-Uncensored-Q4_K_M.gguf", out)
+                self.assertNotIn("DFlash2 guesses from the un-adapted output head", out)
+                cfg = json.loads((t / "strata-qwen4-qwen4-35b-a3b-uncensored-q4_k_m.json").read_text(encoding="utf-8"))
+                self.assertEqual(cfg["args"][cfg["args"].index("--draft-model") + 1], str(sidecar))
+                self.assertEqual(cfg["args"][cfg["args"].index("--lora") + 1], str(adapter.resolve()))
+
+            # Fresh --drafter dflash2 + --lora succeeds with warning (no hard fail)
+            a_df = self._base_args(t, vision="no", drafter="dflash2", lora=[str(adapter)])
+            rc, out, _eng, _cmds, _dl = self._run_install(t, a_df)
+            self.assertEqual(rc, 0, out)
+            self.assertIn("DFlash2 guesses from the un-adapted output head", out)
+            self.assertEqual(out.count("DFlash2 guesses from the un-adapted output head"), 1)
+            cfg_df = json.loads((t / "strata-qwen4-ud-q4_k_xl.json").read_text(encoding="utf-8"))
+            self.assertEqual(cfg_df.get("drafting"), "dflash2")
+            self.assertEqual(cfg_df["args"][cfg_df["args"].index("--lora") + 1], str(adapter.resolve()))
+
+            # Stale saved DFlash2 config (drafting: "dflash2") + fresh --lora succeeds with warning
+            cfg_df["args"] = [x for x in cfg_df["args"] if x != "--lora" and x != str(adapter.resolve())]
+            cfg_df["user_args"] = [x for x in cfg_df.get("user_args", []) if x != "--lora" and x != str(adapter.resolve())]
+            (t / "strata-qwen4-ud-q4_k_xl.json").write_text(json.dumps(cfg_df), encoding="utf-8")
+            rc2, out2, _eng, _cmds, _dl = self._run_install(t, self._base_args(t, vision="no", lora=[str(adapter)]))
+            self.assertEqual(rc2, 0, out2)
+            self.assertIn("DFlash2 guesses from the un-adapted output head", out2)
+
+            # Hand-added DFlash2 --draft-model in user_args without "drafting": "dflash2" still warns
+            cfg_hand = json.loads((t / "strata-qwen4-ud-q4_k_xl.json").read_text(encoding="utf-8"))
+            cfg_hand.pop("drafting", None)
+            dm_path = str(t / "dflash2" / "model.safetensors")
+            cfg_hand["user_args"] = ["--draft-model", dm_path]
+            (t / "strata-qwen4-ud-q4_k_xl.json").write_text(json.dumps(cfg_hand), encoding="utf-8")
+            rc3, out3, _eng, _cmds, _dl = self._run_install(t, self._base_args(t, vision="no", lora=[str(adapter)]))
+            self.assertEqual(rc3, 0, out3)
+            self.assertIn("DFlash2 guesses from the un-adapted output head", out3)
+
     def test_choices_from_config_prefers_longest_tag_without_shadowing_feed_models(self):
         with tempfile.TemporaryDirectory() as tmp:
             t = Path(tmp)

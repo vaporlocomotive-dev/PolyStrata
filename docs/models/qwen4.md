@@ -72,6 +72,8 @@ Useful options:
   `START-HERE.bat --inspect <file-or-folder>`. A single-file GGUF without the MTP block (converted with llama.cpp's
   `--no-mtp`) drafts from its MTP file: put `mtp-<name>-<quant>.gguf` in the same folder and setup passes it via
   `--draft-model`. Without that file the model runs without drafting, and setup says so.
+- **LoRA adapters (`--lora <path[:scale]>`):** opt-in, repeatable local GGUF v3 LoRA sidecar(s) on Windows/Linux
+  (see [LoRA adapters](#lora-adapters---lora) below). Setup never downloads LoRA files.
 
 ## Quantization choices
 
@@ -168,6 +170,36 @@ sizes fit 8 GB cards with partial offloading. Each build carries its MTP layer i
 same IQ2_S / Q2_K_XL / IQ3_XXS / IQ3_S types `strata-poly` dequantizes natively, so no engine change was needed.
 
     python terminal/setup.py --family qwen4-gsq-swift --model IQ3_XXS --yes --no-start
+
+## LoRA adapters (--lora)
+
+Pass `--lora PATH[:SCALE]` (repeatable) to load local GGUF v3 LoRA adapter(s) with any Qwen4 family (`qwen4`,
+`qwen4-gsq`, `qwen4-gsq-swift`) when using a `strata-poly` build with `--lora` support. For example,
+[LPFchan's multilingual fix](https://huggingface.co/LPFchan/Qwen4-35B-A3B-Multilingual-Fix-LoRA) ships a GGUF v3
+adapter targeting `output.weight`. The engine keeps the base weights and the adapter separate and scales updates by
+`(alpha / rank) * SCALE` (default `SCALE` is `1.0`).
+
+```powershell
+.\START-HERE.bat --family qwen4 --model UD-IQ4_XS --lora C:\path\to\adapter.gguf --build --yes --no-start
+```
+
+```bash
+./setup.sh --family qwen4 --model UD-IQ4_XS --lora /path/to/adapter.gguf:0.75 --lora /path/to/second.gguf --build --yes --no-start
+```
+
+- **Local files only:** setup checks that each supplied file exists, is readable, and starts with a `GGUF` header,
+  then saves the absolute path (preserving any `:SCALE` suffix) in the run config. Use an absolute path with
+  `START-HERE.bat` / `./setup.sh` because both wrappers `cd` into `terminal/` before running `setup.py`. Setup never
+  downloads LoRA files.
+- **Switching and removing:** re-run setup with `--setup` (or `--family qwen4 --model <SIZE>`) and the new `--lora`
+  flag(s) to replace the saved adapter(s). To remove adapters, delete the `--lora` entries from both `args` and
+  `user_args` in the run config and restart the server.
+- **Drafter compatibility:** embedded MTP and external MTP sidecars (`mtp-*.gguf`) are supported alongside `--lora`.
+  DFlash2 still runs cleanly with lossless greedy verification, though DFlash2 guesses from the un-adapted output head
+  so output-head LoRAs may reduce draft acceptance; setup prints a warning and recommends embedded MTP or `--no-draft`
+  in that case.
+- **Platform note:** `--lora` in setup is currently wired for Windows and Linux (`terminal/setup.py`). On macOS, pass
+  `--lora PATH[:SCALE]` directly to `strata-poly` or add it to the run config's `args` / `user_args`.
 
 ## Tokenizer, thinking and API behavior
 

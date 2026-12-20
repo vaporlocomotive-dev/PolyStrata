@@ -370,6 +370,14 @@ void axpy(const float* x, float a, float* acc, int n, bool add, void* stream) {
     q(stream).parallel_for(sycl::range<1>(size_t(n)), [=](sycl::id<1> i) { acc[i] = add ? acc[i] + x[i] * a : x[i] * a; });
 }
 
+void lora_scale_add(const float* dy, float alpha_over_r, const float* d_scale, float* y, int n, void* stream) {
+    if (n <= 0 || !d_scale) return;
+    q(stream).parallel_for(sycl::range<1>(size_t(n)), [=](sycl::id<1> i) {
+        const float mult = alpha_over_r * d_scale[0];
+        if (mult != 0.0f) y[i] = sycl::fma(dy[i], mult, y[i]);
+    });
+}
+
 // pieces[0..n) copied by the card's threads, 16 bytes a work-item (stage(): an expert's bytes from the mapped mirror in
 // host memory, which the card reads over the bus).  Four work-groups a piece, up to 1024 pieces a launch row, as CUDA's.
 void gather_pieces(const GatherPiece* pieces, int n, void* stream) {

@@ -5966,6 +5966,363 @@ int main() {
         }
     }
 
+    // 22. PR #523 port on poly.16: GGUF LoRA sidecar loader, zero-recapture CUDA-graph hot-swap,
+    //     trunk fast-path guards (q_wo, SHEXP_FUSED, try_gr_fused, gr_finish, lm_head_sm120_, lin_pair),
+    //     stacked multi-LoRA, and exact F32 merged-weight parity across decode (n=1) and prompt batch (n=36).
+    {
+        const fs::path q4_sn_path = tmp.path / "qwen4_stage_next.gguf";
+        if (fs::exists(q4_sn_path)) {
+            constexpr uint32_t kEmbd = 256, kVocab = 64, kHc = 4, kHcLr = 64, kHcDim = kHc * kEmbd;
+            constexpr uint32_t kFfSh = 64, kSDim = 64, kVHeads = 4, kDInner = kVHeads * kSDim;
+            constexpr uint32_t kHead = 8, kDim = 64, kRank = 4;
+
+            auto make_vals = [](size_t n, uint32_t seed, float amp) {
+                std::vector<float> v(n);
+                uint32_t s = seed;
+                for (size_t i = 0; i < n; ++i) {
+                    s = s * 1664525u + 1013904223u;
+                    const float u = float(int(s >> 23) - 256) / 256.0f;
+                    v[i] = u * amp;
+                }
+                return v;
+            };
+            auto add_pair = [&](GgufBuilder& lb, const std::string& base, uint64_t n_in, uint64_t n_out, uint32_t seed,
+                                float amp) {
+                lb.add_f32_tensor_data(base + ".lora_a", {n_in, kRank}, make_vals((size_t) n_in * kRank, seed, amp));
+                lb.add_f32_tensor_data(base + ".lora_b", {kRank, n_out},
+                                       make_vals((size_t) kRank * n_out, seed + 17u, amp));
+            };
+            auto bit_eq = [](const std::vector<float>& a, const std::vector<float>& b) {
+                return a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0;
+            };
+            auto max_abs_diff = [](const std::vector<float>& a, const std::vector<float>& b) {
+                if (a.size() != b.size()) return std::numeric_limits<float>::infinity();
+                float d = 0.0f;
+                for (size_t i = 0; i < a.size(); ++i) d = std::max(d, std::fabs(a[i] - b[i]));
+                return d;
+            };
+            auto run_one = [&](const fs::path& model_path, const std::vector<std::string>& loras, bool graphs,
+                               const std::vector<int32_t>& prompt, std::vector<float>& out_dec,
+                               std::vector<float>& out_prompt) {
+                Options o;
+                o.model = model_path.string();
+                o.max_context = 128;
+                o.prompt_batch = 32;
+                o.window = 4;
+                o.graphs = graphs;
+                o.kv_grow = false;
+                o.draft = false;
+                o.gpu_experts = true;
+                o.loras = loras;
+                auto eng = Engine::open(o);
+                eng->reset();
+                // Multi-token prompt batch (n=32) with logits
+                eng->eval(prompt.data(), 32, true);
+                out_prompt.assign(eng->logits(), eng->logits() + eng->n_vocab());
+                // Remaining prompt tokens + single-token decode (n=1)
+                if (prompt.size() > 32) eng->eval(prompt.data() + 32, (int) prompt.size() - 32, false);
+                const int32_t tail_tok = 7;
+                eng->eval(&tail_tok, 1, true);
+                out_dec.assign(eng->logits(), eng->logits() + eng->n_vocab());
+                return eng;
+            };
+
+            const fs::path lora_out_a = tmp.path / "lora_out_a.gguf";
+            const fs::path lora_out_b = tmp.path / "lora_out_b.gguf";
+            const auto out_a_f = make_vals((size_t) kEmbd * kRank, 701u, 0.25f);
+            const auto out_b_f = make_vals((size_t) kRank * kVocab, 702u, 0.25f);
+            const auto out2_a_f = make_vals((size_t) kEmbd * kRank, 711u, 0.20f);
+            const auto out2_b_f = make_vals((size_t) kRank * kVocab, 712u, 0.20f);
+            {
+                GgufBuilder lb;
+                lb.add_str("general.type", "adapter");
+                lb.add_str("adapter.type", "lora");
+                lb.add_str("general.architecture", "qwen4exp");
+                lb.add_f32("adapter.lora.alpha", float(kRank) * 2.0f);  // alpha / r = 2.0
+                lb.add_f32_tensor_data("output.weight.lora_a", {kEmbd, kRank}, out_a_f);
+                lb.add_f32_tensor_data("output.weight.lora_b", {kRank, kVocab}, out_b_f);
+                lb.write(lora_out_a);
+            }
+            {
+                GgufBuilder lb;
+                lb.add_str("general.type", "adapter");
+                lb.add_str("adapter.type", "lora");
+                lb.add_str("general.architecture", "qwen4exp");
+                lb.add_f32("adapter.lora.alpha", float(kRank));  // alpha / r = 1.0
+                lb.add_f32_tensor_data("output.weight.lora_a", {kEmbd, kRank}, out2_a_f);
+                lb.add_f32_tensor_data("output.weight.lora_b", {kRank, kVocab}, out2_b_f);
+                lb.write(lora_out_b);
+            }
+
+            // Build F32-output base + offline-merged reference for exact numerical parity
+            const fs::path base_f32 = tmp.path / "qwen4_lora_base_f32.gguf";
+            const fs::path merged_f32 = tmp.path / "qwen4_lora_merged_f32.gguf";
+            auto write_q4_f32_out = [&](const fs::path& dst, bool merge_a, float scale_b) {
+                constexpr uint32_t kTrunk = 4, kExp = 12, kUsed = 2, kFfExp = 128;
+                constexpr uint32_t kKv = 2, kRot = 64, kKHeads = 2, kConv = 4;
+                constexpr uint32_t kConvDim = 2 * kKHeads * kSDim + kDInner;
+                GgufBuilder m;
+                m.add_str("general.architecture", "qwen4exp");
+                m.add_u32("qwen4exp.block_count", kTrunk);
+                m.add_u32("qwen4exp.embedding_length", kEmbd);
+                m.add_u32("qwen4exp.vocab_size", kVocab);
+                m.add_f32("qwen4exp.attention.layer_norm_rms_epsilon", 1e-6f);
+                m.add_u32("qwen4exp.expert_count", kExp);
+                m.add_u32("qwen4exp.expert_used_count", kUsed);
+                m.add_u32("qwen4exp.expert_feed_forward_length", kFfExp);
+                m.add_u32("qwen4exp.expert_shared_feed_forward_length", kFfSh);
+                m.add_u32("qwen4exp.hyper_connection.count", kHc);
+                m.add_u32("qwen4exp.hyper_connection.low_rank", kHcLr);
+                m.add_u32("qwen4exp.attention.head_count", kHead);
+                m.add_u32("qwen4exp.attention.head_count_kv", kKv);
+                m.add_u32("qwen4exp.attention.key_length", kDim);
+                m.add_u32("qwen4exp.attention.value_length", kDim);
+                m.add_u32("qwen4exp.rope.dimension_count", kRot);
+                m.add_f32("qwen4exp.rope.freq_base", 10000000.0f);
+                m.add_u32("qwen4exp.ssm.state_size", kSDim);
+                m.add_u32("qwen4exp.ssm.group_count", kKHeads);
+                m.add_u32("qwen4exp.ssm.time_step_rank", kVHeads);
+                m.add_u32("qwen4exp.ssm.inner_size", kDInner);
+                m.add_u32("qwen4exp.ssm.conv_kernel", kConv);
+                m.add_u32_arr("qwen4exp.attention.recurrent_layers", {1u, 0u, 1u, 0u});
+
+                uint32_t seed = 6100;
+                m.add_q8_0_tensor("token_embd.weight", {kEmbd, kVocab}, ++seed);
+                std::vector<float> out_w = make_vals((size_t) kEmbd * kVocab, 6102u, 0.05f);
+                auto round_bf16 = [](float x) {
+                    uint32_t u = 0;
+                    std::memcpy(&u, &x, 4);
+                    const uint32_t r = ((u >> 16) & 1u) + 0x7fffu;
+                    u = (u + r) & 0xffff0000u;
+                    float y = 0.0f;
+                    std::memcpy(&y, &u, 4);
+                    return y;
+                };
+                if (merge_a) {
+                    for (uint32_t o = 0; o < kVocab; ++o) {
+                        for (uint32_t i = 0; i < kEmbd; ++i) {
+                            double d = 0.0;
+                            for (uint32_t r = 0; r < kRank; ++r) {
+                                d += 2.0 * double(round_bf16(out_b_f[(size_t) o * kRank + r])) *
+                                     double(round_bf16(out_a_f[(size_t) r * kEmbd + i]));
+                                if (scale_b != 0.0f) {
+                                    d += double(scale_b) * double(round_bf16(out2_b_f[(size_t) o * kRank + r])) *
+                                         double(round_bf16(out2_a_f[(size_t) r * kEmbd + i]));
+                                }
+                            }
+                            out_w[(size_t) o * kEmbd + i] += float(d);
+                        }
+                    }
+                }
+                m.add_f32_tensor_data("output.weight", {kEmbd, kVocab}, out_w);
+                m.add_f32_tensor("output_hc_norm.weight", {kHcDim}, 1.0f);
+                m.add_q8_0_tensor("output_hc_down.weight", {kHcDim, kHcLr}, ++seed);
+                m.add_q8_0_tensor("output_hc_up.weight", {kHcLr, kHcDim}, ++seed);
+                for (uint32_t il = 0; il < kTrunk; ++il) {
+                    const std::string p = "blk." + std::to_string(il) + ".";
+                    m.add_f32_tensor(p + "hc_attn_norm.weight", {kHcDim}, 1.0f);
+                    m.add_q8_0_tensor(p + "hc_attn_down.weight", {kHcDim, kHcLr}, ++seed);
+                    m.add_q8_0_tensor(p + "hc_attn_inject.weight", {kHcDim, kHc}, ++seed);
+                    m.add_q8_0_tensor(p + "hc_attn_up.weight", {kHcLr, kHcDim}, ++seed);
+                    m.add_f32_tensor(p + "hc_ffn_norm.weight", {kHcDim}, 1.0f);
+                    m.add_q8_0_tensor(p + "hc_ffn_down.weight", {kHcDim, kHcLr}, ++seed);
+                    m.add_q8_0_tensor(p + "hc_ffn_inject.weight", {kHcDim, kHc}, ++seed);
+                    m.add_q8_0_tensor(p + "hc_ffn_up.weight", {kHcLr, kHcDim}, ++seed);
+                    if (il == 0 || il == 2) {
+                        m.add_q8_0_tensor(p + "attn_qkv.weight", {kEmbd, kConvDim}, ++seed);
+                        m.add_q8_0_tensor(p + "attn_gate.weight", {kEmbd, kDInner}, ++seed);
+                        m.add_q8_0_tensor(p + "ssm_alpha.weight", {kEmbd, kVHeads}, ++seed);
+                        m.add_q8_0_tensor(p + "ssm_beta.weight", {kEmbd, kVHeads}, ++seed);
+                        m.add_f32_tensor(p + "ssm_conv1d.weight", {kConv, kConvDim}, 0.1f);
+                        m.add_f32_tensor(p + "ssm_dt.bias", {kVHeads}, 0.0f);
+                        m.add_f32_tensor(p + "ssm_a", {kVHeads}, -0.5f);
+                        m.add_f32_tensor(p + "ssm_norm.weight", {kSDim}, 1.0f);
+                        m.add_q8_0_tensor(p + "ssm_out.weight", {kDInner, kEmbd}, ++seed);
+                    } else {
+                        m.add_q8_0_tensor(p + "attn_q.weight", {kEmbd, 2 * kHead * kDim}, ++seed);
+                        m.add_q8_0_tensor(p + "attn_k.weight", {kEmbd, kKv * kDim}, ++seed);
+                        m.add_q8_0_tensor(p + "attn_v.weight", {kEmbd, kKv * kDim}, ++seed);
+                        m.add_f32_tensor(p + "attn_q_norm.weight", {kDim}, 1.0f);
+                        m.add_f32_tensor(p + "attn_k_norm.weight", {kDim}, 1.0f);
+                        m.add_q8_0_tensor(p + "attn_output.weight", {kHead * kDim, kEmbd}, ++seed);
+                    }
+                    m.add_f32_tensor(p + "ffn_gate_inp.weight", {kEmbd, kExp}, 0.01f);
+                    m.add_f32_tensor(p + "ffn_gate_inp_shexp.weight", {kEmbd}, 0.01f);
+                    m.add_q8_0_tensor(p + "ffn_gate_shexp.weight", {kEmbd, kFfSh}, ++seed);
+                    m.add_q8_0_tensor(p + "ffn_up_shexp.weight", {kEmbd, kFfSh}, ++seed);
+                    m.add_q8_0_tensor(p + "ffn_down_shexp.weight", {kFfSh, kEmbd}, ++seed);
+                    m.add_q8_0_tensor(p + "ffn_gate_up_exps.weight", {kEmbd, 2 * kFfExp, kExp}, ++seed);
+                    m.add_q8_0_tensor(p + "ffn_down_exps.weight", {kFfExp, kEmbd, kExp}, ++seed);
+                }
+                m.write(dst);
+            };
+            write_q4_f32_out(base_f32, false, 0.0f);
+            write_q4_f32_out(merged_f32, true, 0.5f);
+
+            std::vector<int32_t> prompt(36);
+            for (size_t i = 0; i < prompt.size(); ++i) prompt[i] = (int32_t) ((i * 7 + 3) % kVocab);
+
+            // 22a. Stacked multi-LoRA (output.weight) vs offline merged F32 weights (prompt tail + n=1 decode)
+            std::vector<float> base_d, base_p, merged_d, merged_p, lora_d, lora_p, z_d, z_p;
+            run_one(base_f32, {}, false, prompt, base_d, base_p);
+            run_one(merged_f32, {}, false, prompt, merged_d, merged_p);
+            run_one(base_f32, {lora_out_a.string() + ":0.0", lora_out_b.string() + ":0.0"}, false, prompt, z_d, z_p);
+            expect(bit_eq(base_d, z_d) && bit_eq(base_p, z_p),
+                   "#523: scale=0.0 stacked LoRA matches no-LoRA baseline bit-identically (prompt tail + n=1 decode)");
+            run_one(base_f32, {lora_out_a.string(), lora_out_b.string() + ":0.5"}, false, prompt, lora_d, lora_p);
+            const float diff_d = max_abs_diff(lora_d, merged_d);
+            const float diff_p = max_abs_diff(lora_p, merged_p);
+            const float base_gap = max_abs_diff(base_d, merged_d);
+            expect(base_gap > 1e-2f && diff_d < 5e-3f && diff_p < 5e-3f,
+                   (std::string("#523: stacked multi-LoRA matches offline merged weights (diff_d=") +
+                    std::to_string(diff_d) + ", diff_p=" + std::to_string(diff_p) +
+                    ", base_gap=" + std::to_string(base_gap) + ")")
+                       .c_str());
+
+            // Multi-row output.weight LoRA via eval_all_logits (n=16 > 8-row chunk cap)
+            {
+                auto run_all_logits = [&](const fs::path& model_path, const std::vector<std::string>& loras,
+                                          const std::vector<int32_t>& toks) {
+                    Options o;
+                    o.model = model_path.string();
+                    o.max_context = 128;
+                    o.prompt_batch = 32;
+                    o.window = 4;
+                    o.graphs = false;
+                    o.kv_grow = false;
+                    o.draft = false;
+                    o.gpu_experts = true;
+                    o.all_logits = true;
+                    o.loras = loras;
+                    auto eng = Engine::open(o);
+                    eng->reset();
+                    const size_t nv = (size_t) eng->n_vocab();
+                    std::vector<float> all(toks.size() * nv, 0.0f);
+                    eng->eval_all_logits(toks.data(), (int) toks.size(),
+                                         [&](int off, int count, const float* block) {
+                                             std::memcpy(all.data() + (size_t) off * nv, block,
+                                                         (size_t) count * nv * sizeof(float));
+                                         });
+                    return all;
+                };
+                const std::vector<int32_t> p16(prompt.begin(), prompt.begin() + 16);
+                const auto all_base = run_all_logits(base_f32, {}, p16);
+                const auto all_merged = run_all_logits(merged_f32, {}, p16);
+                const auto all_zero =
+                    run_all_logits(base_f32, {lora_out_a.string() + ":0.0", lora_out_b.string() + ":0.0"}, p16);
+                const auto all_lora =
+                    run_all_logits(base_f32, {lora_out_a.string(), lora_out_b.string() + ":0.5"}, p16);
+                const float diff_all = max_abs_diff(all_lora, all_merged);
+                const float gap_all = max_abs_diff(all_base, all_merged);
+                expect(bit_eq(all_base, all_zero) && gap_all > 1e-2f && diff_all < 5e-3f,
+                       (std::string("#523: eval_all_logits n=16 multi-row output.weight LoRA matches merged F32 "
+                                    "(diff_all=") +
+                        std::to_string(diff_all) + ", gap_all=" + std::to_string(gap_all) + ")")
+                           .c_str());
+            }
+
+            // 22b. Zero-recapture hot-swap inside captured CUDA graph (o.graphs = true)
+            {
+                const int32_t tail_tok = 7;
+                std::vector<float> g_base_d, g_on1, g_off, g_on2;
+                {
+                    Options o;
+                    o.model = q4_sn_path.string();
+                    o.max_context = 128;
+                    o.prompt_batch = 32;
+                    o.window = 4;
+                    o.graphs = true;
+                    o.kv_grow = false;
+                    o.draft = false;
+                    o.gpu_experts = true;
+                    auto eng = Engine::open(o);
+                    eng->reset();
+                    expect(eng->read(prompt.data(), (int) prompt.size()), "#523: graph baseline read() succeeds");
+                    eng->eval(&tail_tok, 1, true);
+                    g_base_d.assign(eng->logits(), eng->logits() + eng->n_vocab());
+                }
+                Options o;
+                o.model = q4_sn_path.string();
+                o.max_context = 128;
+                o.prompt_batch = 32;
+                o.window = 4;
+                o.graphs = true;
+                o.kv_grow = false;
+                o.draft = false;
+                o.gpu_experts = true;
+                o.loras = {lora_out_a.string()};
+                auto eng = Engine::open(o);
+                expect(eng->lora_count() == 1, "#523: Engine::lora_count() reports 1 loaded adapter");
+                eng->reset();
+                expect(eng->read(prompt.data(), (int) prompt.size()), "#523: graph test read() succeeds (scale=1.0)");
+                eng->eval(&tail_tok, 1, true);
+                g_on1.assign(eng->logits(), eng->logits() + eng->n_vocab());
+                eng->set_lora_scale(0, 0.0f);
+                eng->reset();
+                expect(eng->read(prompt.data(), (int) prompt.size()), "#523: graph test read() succeeds (scale=0.0)");
+                eng->eval(&tail_tok, 1, true);
+                g_off.assign(eng->logits(), eng->logits() + eng->n_vocab());
+                eng->set_lora_scale(0, 1.0f);
+                eng->reset();
+                expect(eng->read(prompt.data(), (int) prompt.size()),
+                       "#523: graph test read() succeeds (scale=1.0 replay)");
+                eng->eval(&tail_tok, 1, true);
+                g_on2.assign(eng->logits(), eng->logits() + eng->n_vocab());
+                bool bad_idx_threw = false, nan_threw = false;
+                try { eng->set_lora_scale(1, 1.0f); } catch (const std::out_of_range&) { bad_idx_threw = true; }
+                try { eng->set_lora_scale(0, std::numeric_limits<float>::quiet_NaN()); }
+                catch (const std::invalid_argument&) { nan_threw = true; }
+                expect(bit_eq(g_base_d, g_off) && bit_eq(g_on1, g_on2) && max_abs_diff(g_base_d, g_on1) > 1e-2f &&
+                           bad_idx_threw && nan_threw,
+                       "#523: CUDA-graph hot-swap 1.0 -> 0.0 -> 1.0 is bit-exact with zero recapture and validates args");
+            }
+
+            // 22c. Every guarded Qwen4 trunk fast path must visibly respond to its LoRA (no silent bypass)
+            struct TargetSpec { const char* name; uint64_t n_in; uint64_t n_out; uint32_t seed; };
+            const TargetSpec targets[] = {
+                {"blk.0.ssm_out.weight", kDInner, kEmbd, 801u},
+                {"blk.0.ffn_gate_shexp.weight", kEmbd, kFfSh, 802u},
+                {"blk.0.ffn_up_shexp.weight", kEmbd, kFfSh, 803u},
+                {"blk.0.ffn_down_shexp.weight", kFfSh, kEmbd, 804u},
+                {"blk.0.hc_attn_down.weight", kHcDim, kHcLr, 805u},
+                {"blk.0.hc_attn_up.weight", kHcLr, kHcDim, 806u},
+                {"blk.1.attn_output.weight", kHead * kDim, kEmbd, 807u},
+                {"blk.0.ffn_gate_inp.weight", kEmbd, 12u, 808u},
+                {"blk.0.ffn_gate_inp_shexp.weight", kEmbd, 1u, 809u},
+            };
+            std::vector<float> q4_base_d, q4_base_p;
+            run_one(q4_sn_path, {}, false, prompt, q4_base_d, q4_base_p);
+            for (const TargetSpec& ts : targets) {
+                const fs::path tp = tmp.path / (std::string("lora_") + std::to_string(ts.seed) + ".gguf");
+                GgufBuilder lb;
+                lb.add_str("general.type", "adapter");
+                lb.add_str("adapter.type", "lora");
+                lb.add_str("general.architecture", "qwen4exp");
+                lb.add_f32("adapter.lora.alpha", float(kRank) * 2.0f);
+                add_pair(lb, ts.name, ts.n_in, ts.n_out, ts.seed, 0.30f);
+                lb.write(tp);
+                std::vector<float> td, tp_out;
+                run_one(q4_sn_path, {tp.string()}, false, prompt, td, tp_out);
+                const float dd = max_abs_diff(q4_base_d, td);
+                const float dp = max_abs_diff(q4_base_p, tp_out);
+                expect(dd > 1e-4f && dp > 1e-4f,
+                       (std::string("#523: guarded Qwen4 fast path applies LoRA on ") + ts.name +
+                        " (dd=" + std::to_string(dd) + ", dp=" + std::to_string(dp) + ")")
+                           .c_str());
+                if (ts.seed == 809u) {
+                    std::vector<float> gb_d, gb_p, gt_d, gt_p;
+                    run_one(q4_sn_path, {}, true, prompt, gb_d, gb_p);
+                    run_one(q4_sn_path, {tp.string()}, true, prompt, gt_d, gt_p);
+                    const float gdd = max_abs_diff(gb_d, gt_d);
+                    expect(gdd > 1e-4f,
+                           (std::string("#523: graphs=true applies LoRA on blk.0.ffn_gate_inp_shexp.weight (dd=") +
+                            std::to_string(gdd) + ")")
+                               .c_str());
+                }
+            }
+        }
+    }
+
     std::printf("%d checks, %d failed\n", checks, failed);
     return failed ? 1 : 0;
 }

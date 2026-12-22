@@ -1,4 +1,5 @@
 #include "strata/poly/cold_budget.hpp"
+#include "read_ahead_policy.hpp"
 
 #include <cstdio>
 #include <limits>
@@ -29,6 +30,74 @@ void test_windows_soft_mmap() {
     CHECK(!use_windows_soft_mmap(1, false, false, true, false));
     CHECK(!use_windows_soft_mmap(1, false, false, false, true));
     CHECK(!use_windows_soft_mmap(-1, false, false, false, false));
+}
+
+void test_windows_read_ahead_mode() {
+    CHECK(parse_windows_read_ahead_mode(nullptr) == WindowsReadAheadMode::kOn);
+    CHECK(parse_windows_read_ahead_mode("") == WindowsReadAheadMode::kOn);
+    CHECK(parse_windows_read_ahead_mode("1") == WindowsReadAheadMode::kOn);
+    CHECK(parse_windows_read_ahead_mode("on") == WindowsReadAheadMode::kOn);
+    CHECK(parse_windows_read_ahead_mode("0") == WindowsReadAheadMode::kOff);
+    CHECK(parse_windows_read_ahead_mode("off") == WindowsReadAheadMode::kOff);
+    CHECK(parse_windows_read_ahead_mode("false") == WindowsReadAheadMode::kOff);
+    CHECK(parse_windows_read_ahead_mode("no") == WindowsReadAheadMode::kOff);
+    CHECK(parse_windows_read_ahead_mode("auto") == WindowsReadAheadMode::kAuto);
+
+    // Default (unset) and forced-on keep the warm-up on, regardless of RAM.
+    CHECK(win_prefill_read_ahead_enabled(WindowsReadAheadMode::kOn, false, true, false, 64 * GiB, 1 * GiB, 0, 4 * GiB));
+    CHECK(win_prefill_read_ahead_enabled(WindowsReadAheadMode::kOff, false, true, false, 64 * GiB, 1 * GiB, 0, 4 * GiB) == false);
+
+    // Auto skips the per-prefill warm-up when cold experts + conversation cache + headroom already fit in RAM.
+    CHECK(win_prefill_read_ahead_enabled(WindowsReadAheadMode::kAuto, false, true, false, 52 * GiB, 28 * GiB, 8 * GiB,
+                                         4 * GiB) == false);
+    // Exactly enough room is treated as tight (<=), and tight RAM keeps the warm-up for layer-ahead benefits.
+    CHECK(win_prefill_read_ahead_enabled(WindowsReadAheadMode::kAuto, false, true, false, 40 * GiB, 28 * GiB, 8 * GiB,
+                                         4 * GiB) == true);
+    CHECK(win_prefill_read_ahead_enabled(WindowsReadAheadMode::kAuto, false, true, false, 39 * GiB, 28 * GiB, 8 * GiB,
+                                         4 * GiB) == true);
+    // Unknown host RAM, active initial mapping, constrained soft-mmap budget, or dropped pages keep it on.
+    CHECK(win_prefill_read_ahead_enabled(WindowsReadAheadMode::kAuto, false, true, false, 0, 1 * GiB, 0, 4 * GiB) == true);
+    CHECK(win_prefill_read_ahead_enabled(WindowsReadAheadMode::kAuto, false, false, false, 64 * GiB, 1 * GiB, 0, 4 * GiB) == true);
+    CHECK(win_prefill_read_ahead_enabled(WindowsReadAheadMode::kAuto, true, true, false, 64 * GiB, 1 * GiB, 0, 4 * GiB) == true);
+    CHECK(win_prefill_read_ahead_enabled(WindowsReadAheadMode::kAuto, false, true, true, 64 * GiB, 1 * GiB, 0, 4 * GiB) == true);
+    // Saturating arithmetic must not wrap into an apparently ample budget.
+    CHECK(win_prefill_read_ahead_enabled(WindowsReadAheadMode::kAuto, false, true, false, SIZE_MAX, SIZE_MAX, SIZE_MAX,
+                                         SIZE_MAX) == true);
+
+    // Windows resident mapped-page working-set helper: never underflows when PrivateUsage >= WorkingSetSize.
+    CHECK(win_shared_mapped_ws_bytes(25 * GiB, 4 * GiB) == 21 * GiB);
+    CHECK(win_shared_mapped_ws_bytes(4 * GiB, 4 * GiB) == 0);
+    CHECK(win_shared_mapped_ws_bytes(3 * GiB, 4 * GiB) == 0);
+
+    // Steady-state 48 GiB host (#866): mapped cold experts already resident in the process WS and already-parked
+    // conversation cache bytes are excluded from ullAvailPhys and must not be double-counted against headroom.
+    // 24 GiB cold - 21 GiB resident WS = 3 GiB unresident; 8 GiB cache - 4 GiB parked = 4 GiB unparked;
+    // + 8.5 GiB headroom = 15.5 GiB need < 16 GiB avail -> skip redundant per-prefill ReadFile warm-up.
+    const WinPrefillReadAheadDecision steady = win_prefill_read_ahead_eval(
+        WindowsReadAheadMode::kAuto, false, true, false, 16 * GiB, 24 * GiB, 21 * GiB, 8 * GiB, 4 * GiB,
+        (8 * GiB) + (512 * MiB));
+    CHECK(!steady.enabled);
+    CHECK(steady.resident_cold_credit_bytes == 21 * GiB);
+    CHECK(steady.unresident_cold_bytes == 3 * GiB);
+    CHECK(steady.unparked_cache_bytes == 4 * GiB);
+    CHECK(steady.need_bytes == (15 * GiB) + (512 * MiB));
+
+    // If OS trims resident mapped WS under memory pressure (21 GiB -> 12 GiB), auto re-enables warm-up.
+    const WinPrefillReadAheadDecision trimmed = win_prefill_read_ahead_eval(
+        WindowsReadAheadMode::kAuto, false, true, false, 16 * GiB, 24 * GiB, 12 * GiB, 8 * GiB, 4 * GiB,
+        (8 * GiB) + (512 * MiB));
+    CHECK(trimmed.enabled);
+    CHECK(trimmed.unresident_cold_bytes == 12 * GiB);
+
+    // Resident WS credit is capped at mapped_cold_bytes and parked credit is capped at conversation_cache_bytes
+    // so neither can ever underflow or eat into the OS headroom.
+    const WinPrefillReadAheadDecision capped = win_prefill_read_ahead_eval(
+        WindowsReadAheadMode::kAuto, false, true, false, 4 * GiB, 10 * GiB, 20 * GiB, 4 * GiB, 6 * GiB, 4 * GiB);
+    CHECK(capped.resident_cold_credit_bytes == 10 * GiB);
+    CHECK(capped.unresident_cold_bytes == 0);
+    CHECK(capped.unparked_cache_bytes == 0);
+    CHECK(capped.need_bytes == 4 * GiB);
+    CHECK(capped.enabled == true);  // avail (4 GiB) <= headroom (4 GiB)
 }
 
 void test_warm_pin_budget() {
@@ -569,6 +638,7 @@ void test_plan_unbounded_cold_pool_bound_multi_class() {
 
 int main() {
     test_windows_soft_mmap();
+    test_windows_read_ahead_mode();
     test_warm_pin_budget();
     test_bounded_pinned_coexistence_no_quarter_split();
     test_clamping_against_tighter_safe_avail_phys();

@@ -1086,6 +1086,13 @@ public:
     /// Runtime host RAM floor enforcement: updates minimum free host RAM target (recursively across split cards)
     /// and proactively shrinks releasable host buffers (h_marks_, h_res_, unlocked kept_ / cold mmap pages, images).
     void set_host_min_free_bytes(uint64_t bytes);
+    /// Update the configured conversation cache RAM budget (MiB) recursively across split stages (for example after
+    /// `--conversation-cache-mib auto` resolves post-load).
+    void set_conversation_cache_mib(int64_t mib);
+    /// Optional hook returning currently parked conversation cache RAM bytes so STRATA_READ_AHEAD=auto does not
+    /// double-count already-parked RAM against available physical RAM.
+    using ConversationCacheUsedHook = std::function<size_t()>;
+    void set_conversation_cache_used_hook(ConversationCacheUsedHook hook);
     /// Metal: a warning on stderr when --ram-experts-mib -1 maps more cold experts than tight unified memory holds
     /// beside the host RAM floor.  Only a warning; nothing changes.
     void warn_host_ram_config() const;
@@ -1110,6 +1117,8 @@ public:
     using PagedKvReclaimHook = std::function<size_t(int protect_seq, const int* extra_protect, int n_extra_protect)>;
     void set_paged_kv_reclaim_hook(PagedKvReclaimHook hook);
     bool uses_mapped_cold_experts() const { return soft_mmap_ || (next_ && next_->uses_mapped_cold_experts()); }
+    /// Whether the Windows per-prefill ReadFile warm-up should run (STRATA_READ_AHEAD=auto checks host RAM headroom).
+    bool prefill_read_ahead_on() const;
     static int metal_auto_window(int default_window, bool has_recurrent, bool partial_cache, bool auto_enabled) {
         return (auto_enabled && has_recurrent && partial_cache && default_window > 2) ? 2 : default_window;
     }
@@ -3268,6 +3277,8 @@ protected:
     }
     uint64_t host_min_free_bytes_ = uint64_t(2560) << 20;   ///< target free host RAM headroom for F2 shrink / mark_buffers
     HostReclaimHook host_reclaim_hook_;
+    ConversationCacheUsedHook conv_cache_used_hook_;
+    mutable std::atomic<int> read_ahead_auto_last_{-1};
     void copy_parallel(const uint8_t* from, uint8_t* to, size_t bytes) const;
     void pack_card_state(const uint8_t* raw, uint8_t* dst) const;
     void save_raw_state(uint8_t* dst);

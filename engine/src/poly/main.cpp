@@ -757,9 +757,13 @@ struct Session {
         Engine* eng = nullptr;
         HostReclaimGuard(Engine& e, Conversations<Engine>& convs) : eng(&e) {
             eng->set_host_reclaim_hook([&convs](size_t need) { return convs.evict_for_kv_growth(need); });
+            eng->set_conversation_cache_used_hook([&convs] { return convs.parked_bytes(); });
         }
         ~HostReclaimGuard() {
-            if (eng) eng->set_host_reclaim_hook({});
+            if (eng) {
+                eng->set_host_reclaim_hook({});
+                eng->set_conversation_cache_used_hook({});
+            }
         }
         HostReclaimGuard(const HostReclaimGuard&) = delete;
         HostReclaimGuard& operator=(const HostReclaimGuard&) = delete;
@@ -10541,6 +10545,10 @@ int main(int argc, char** argv) {
                           want_lookup_aimd, batch_mtp_cap);
         ss.init_grammar(o.model, want_grammar);
         engine.set_host_min_free_bytes(ss.ram_policy ? ss.ram_policy->soft_floor_bytes() : 0);
+        engine.set_conversation_cache_mib(
+            (want_serve && cache.o.checkpoints > 0 && cache.o.park_slots > 0 && cache.o.park_mib > 0)
+                ? cache.o.park_mib
+                : 0);
         engine.warn_host_ram_config();
         ss.pinned = pinned;
         ss.pin_dir = pin_dir;
